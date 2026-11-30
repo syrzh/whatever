@@ -1,9 +1,11 @@
 // zond-probe: reachability check for domains from the current network.
 //
-// Per domain: DNS (local vs control resolver) -> TCP -> TLS with a neutral SNI
-// (control, done first so a DPI trigger cannot spoil it) -> TLS with the real
-// SNI -> HTTP GET. Checks that hit the same IP are serialized and spaced out,
-// because a DPI trigger can briefly block the whole IP for this client.
+// Per domain: DNS (local resolver vs DNS-over-HTTPS) -> TCP -> TLS with a neutral
+// SNI (control, done first so a DPI trigger cannot spoil it) -> TLS with the real
+// SNI -> HTTP GET. If the local path fails and local DNS disagrees with DoH, the
+// same is repeated against the DoH address to separate DNS spoofing from DPI.
+// Checks that hit the same IP are serialized and spaced out, because a DPI
+// trigger can briefly block the whole IP for this client.
 //
 // Output: one JSON batch document (the same payload the agent will POST to the
 // backend). Progress goes to stderr, payload to stdout / -out / -post.
@@ -40,10 +42,10 @@ import (
 	"time"
 )
 
-// Set at build time: go build -ldflags "-X main.version=v0.3.1"
+// Set at build time: go build -ldflags "-X main.version=v0.3.2"
 var version = "dev"
 
-const schemaVersion = 1
+const schemaVersion = 2
 
 type Step struct {
 	OK      bool    `json:"ok"`
@@ -52,24 +54,44 @@ type Step struct {
 	ErrKind string  `json:"err_kind,omitempty"` // timeout | reset | refused | eof | tls | dns | other
 }
 
+// PathCheck is everything we do against one IP address.
+type PathCheck struct {
+	IP         string  `json:"ip"`
+	IPWaitMs   float64 `json:"ip_wait_ms,omitempty"` // waited for the same-IP gap
+	TCP        *Step   `json:"tcp,omitempty"`
+	TLSControl *Step   `json:"tls_control,omitempty"`
+	TLS        *Step   `json:"tls,omitempty"`
+	Verdict    string  `json:"verdict"`
+
+	conn *tls.Conn // open connection after a successful real-SNI handshake
+}
+
 type Result struct {
-	Target       string   `json:"target"`
-	StartedAt    string   `json:"started_at"`
-	LocalIPs     []string `json:"local_ips"`
-	ControlIPs   []string `json:"control_ips"`
-	DNSDiffers   bool     `json:"dns_differs"`
-	DNS          Step     `json:"dns"`
-	IP           string   `json:"ip,omitempty"`
-	IPWaitMs     float64  `json:"ip_wait_ms,omitempty"` // time spent waiting for the same-IP gap
-	TCP          *Step    `json:"tcp,omitempty"`
-	TLSControl   *Step    `json:"tls_control,omitempty"`
-	TLS          *Step    `json:"tls,omitempty"`
-	HTTP         *Step    `json:"http,omitempty"`
-	HTTPStatus   int      `json:"http_status,omitempty"`
-	HTTPLocation string   `json:"http_location,omitempty"`
-	HTTPBytes    int      `json:"http_bytes,omitempty"`
-	HTTPTitle    string   `json:"http_title,omitempty"`
-	Verdict      string   `json:"verdict"`
+	Target       string     `json:"target"`
+	Attempt      int        `json:"attempt"`
+	StartedAt    string     `json:"started_at"`
+	DNS          Step       `json:"dns"`
+	LocalIPs     []string   `json:"local_ips"`
+	DoHIPs       []string   `json:"doh_ips"`
+	DoHProvider  string     `json:"doh_provider,omitempty"`
+	DoHError     string     `json:"doh_error,omitempty"`
+	DNSDisjoint  bool       `json:"dns_disjoint"` // local and DoH answers share no IP
+	DNSSpoof     bool       `json:"dns_spoof"`    // local DNS answer judged fake
+	Local        *PathCheck `json:"local,omitempty"`
+	Alt          *PathCheck `json:"alt,omitempty"` // same checks against the DoH address
+	HTTP         *Step      `json:"http,omitempty"`
+	HTTPStatus   int        `json:"http_status,omitempty"`
+	HTTPLocation string     `json:"http_location,omitempty"`
+	HTTPBytes    int        `json:"http_bytes,omitempty"`
+	HTTPTitle    string     `json:"http_title,omitempty"`
+	Verdict      string     `json:"verdict"`
+}
+
+type Summary struct {
+	Target  string         `json:"target"`
+	Verdict string         `json:"verdict"` // most frequent verdict
+	Stable  bool           `json:"stable"`  // all attempts agree
+	Counts  map[string]int `json:"counts"`
 }
 
 type Network struct {
@@ -82,18 +104,21 @@ type Network struct {
 }
 
 type Batch struct {
-	Schema       int      `json:"schema"`
-	BatchID      string   `json:"batch_id"`
-	ProbeID      string   `json:"probe_id,omitempty"`
-	ProbeVersion string   `json:"probe_version"`
-	Iface        string   `json:"iface,omitempty"`
-	LocalDNS     string   `json:"local_dns"`
-	ControlDNS   string   `json:"control_dns"`
-	ControlSNI   string   `json:"control_sni"`
-	Network      Network  `json:"network"`
-	StartedAt    string   `json:"started_at"`
-	FinishedAt   string   `json:"finished_at"`
-	Results      []Result `json:"results"`
+	Schema       int       `json:"schema"`
+	BatchID      string    `json:"batch_id"`
+	ProbeID      string    `json:"probe_id,omitempty"`
+	ProbeVersion string    `json:"probe_version"`
+	Iface        string    `json:"iface,omitempty"`
+	LocalDNS     string    `json:"local_dns"`
+	DoH          []string  `json:"doh"`
+	ControlSNI   string    `json:"control_sni"`
+	Repeat       int       `json:"repeat"`
+	Network      Network   `json:"network"`
+	StartedAt    string    `json:"started_at"`
+	FinishedAt   string    `json:"finished_at"`
+	StubIPs      []string  `json:"stub_ips,omitempty"` // local DNS answers shared by several spoofed domains
+	Summary      []Summary `json:"summary"`
+	Results      []Result  `json:"results"`
 }
 
 // Built-in list used when neither -target nor -list is given.
@@ -118,7 +143,8 @@ var (
 	port        = flag.Int("port", 443, "TCP port")
 	iface       = flag.String("iface", "", "network interface to bind to (needs root), e.g. wwan0")
 	localDNS    = flag.String("dns", "", "local resolver IP (default: first nameserver in /etc/resolv.conf)")
-	controlDNS  = flag.String("control-dns", "1.1.1.1", "control resolver IP")
+	dohList     = flag.String("doh", "https://1.1.1.1/dns-query,https://8.8.8.8/resolve,https://dns.quad9.net:5053/dns-query", "DoH JSON endpoints, tried in order")
+	repeat      = flag.Int("repeat", 1, "attempts per domain")
 	controlSNI  = flag.String("control-sni", "example.com", "neutral SNI for the control TLS test")
 	timeout     = flag.Duration("timeout", 10*time.Second, "timeout per step")
 	maxBody     = flag.Int64("max-body", 32*1024, "max bytes of the HTTP body to read")
@@ -154,14 +180,17 @@ func main() {
 		ProbeVersion: version,
 		Iface:        *iface,
 		LocalDNS:     *localDNS,
-		ControlDNS:   *controlDNS,
+		DoH:          dohEndpoints(),
 		ControlSNI:   *controlSNI,
+		Repeat:       max(1, *repeat),
 		StartedAt:    now(),
 	}
 	batch.Network = lookupNetwork()
 	logf("network: %s %s %s %s", batch.Network.IP, batch.Network.Org, batch.Network.City, batch.Network.Country)
 
 	batch.Results = runAll(targets)
+	batch.StubIPs = markStubs(batch.Results)
+	batch.Summary = summarize(targets, batch.Results)
 	batch.FinishedAt = now()
 
 	payload, err := json.Marshal(batch)
@@ -188,21 +217,34 @@ func main() {
 }
 
 // runAll checks targets in parallel, but never two checks on the same IP at
-// once, and with at least -ip-gap between checks on the same IP.
+// once, and with at least -ip-gap between checks on the same IP. With -repeat N
+// every target is checked N times (the IP gate spaces the attempts out).
 func runAll(targets []string) []Result {
-	results := make([]Result, len(targets))
+	type job struct {
+		target  string
+		attempt int
+	}
+	var jobs []job
+	for a := 1; a <= max(1, *repeat); a++ {
+		for _, t := range targets {
+			jobs = append(jobs, job{t, a})
+		}
+	}
+	results := make([]Result, len(jobs))
 	gate := newIPGate(*ipGap)
 	sem := make(chan struct{}, max(1, *parallel))
 	var wg sync.WaitGroup
-	for i, t := range targets {
+	for i, j := range jobs {
 		wg.Add(1)
-		go func(i int, t string) {
+		go func(i int, j job) {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			results[i] = check(t, gate)
-			logf("%-20s %s", t, results[i].Verdict)
-		}(i, t)
+			r := check(j.target, gate)
+			r.Attempt = j.attempt
+			results[i] = r
+			logf("%-20s #%d %s", j.target, j.attempt, r.Verdict)
+		}(i, j)
 	}
 	wg.Wait()
 	return results
@@ -212,47 +254,90 @@ func check(host string, gate *ipGate) Result {
 	r := Result{Target: host, StartedAt: now()}
 	dialer := newDialer()
 
-	// 1. DNS.
+	// 1. DNS: local resolver (what the subscriber gets) vs DoH (cannot be spoofed in transit).
 	start := time.Now()
 	localIPs, err := resolve(dialer, *localDNS, host)
 	r.DNS = step(start, err)
 	r.LocalIPs = localIPs
-	r.ControlIPs, _ = resolve(dialer, *controlDNS, host)
-	r.DNSDiffers = !sameSet(r.LocalIPs, r.ControlIPs)
+	r.DoHIPs, r.DoHProvider, r.DoHError = resolveDoH(dialer, host)
+	r.DNSDisjoint = len(r.LocalIPs) > 0 && len(r.DoHIPs) > 0 && disjoint(r.LocalIPs, r.DoHIPs)
+
 	if err != nil || len(localIPs) == 0 {
-		r.Verdict = "DNS_FAIL"
+		if len(r.DoHIPs) == 0 {
+			r.Verdict = "DNS_FAIL"
+			return r
+		}
+		// Local DNS refuses to answer but DoH knows the name: DNS-level block,
+		// then see what the network does with the real address.
+		r.DNSSpoof = true
+		r.Alt = probePath(dialer, gate, r.DoHIPs[0], host)
+		r.Verdict = dnsVerdict(r.Alt.Verdict)
+		r.finishHTTP(r.Alt, host)
 		return r
 	}
-	r.IP = localIPs[0]
-	addr := net.JoinHostPort(r.IP, fmt.Sprint(*port))
 
-	// Everything below talks to r.IP: take the per-IP gate.
-	waited := gate.acquire(r.IP)
-	defer gate.release(r.IP)
-	r.IPWaitMs = float64(waited.Microseconds()) / 1000
+	// 2. Path to the address local DNS gave us.
+	r.Local = probePath(dialer, gate, localIPs[0], host)
+	if r.Local.Verdict == "OK" {
+		r.Verdict = "OK"
+		r.finishHTTP(r.Local, host)
+		return r
+	}
 
-	// 2. TCP.
-	start = time.Now()
+	// 3. Local path failed. If local DNS disagrees with DoH, try the DoH address:
+	// if it works there, the block is DNS only.
+	if r.DNSDisjoint {
+		r.Alt = probePath(dialer, gate, r.DoHIPs[0], host)
+		if r.Alt.Verdict == "OK" {
+			r.DNSSpoof = true
+			r.Verdict = "DNS_SPOOF"
+			r.finishHTTP(r.Alt, host)
+			return r
+		}
+		// Blocked on both addresses: report what the network does to the real server.
+		r.Verdict = r.Alt.Verdict
+		return r
+	}
+	r.Verdict = r.Local.Verdict
+	return r
+}
+
+func dnsVerdict(pathVerdict string) string {
+	if pathVerdict == "OK" {
+		return "DNS_SPOOF"
+	}
+	return pathVerdict
+}
+
+// probePath: TCP -> control TLS (neutral SNI) -> real TLS on a fresh connection.
+// On success the real-SNI connection is left open in pc.conn for the HTTP step.
+func probePath(dialer *net.Dialer, gate *ipGate, ip, host string) *PathCheck {
+	pc := &PathCheck{IP: ip}
+	addr := net.JoinHostPort(ip, fmt.Sprint(*port))
+
+	waited := gate.acquire(ip)
+	defer gate.release(ip)
+	pc.IPWaitMs = float64(waited.Microseconds()) / 1000
+
+	start := time.Now()
 	conn, err := dialer.Dial("tcp", addr)
 	tcpStep := step(start, err)
-	r.TCP = &tcpStep
+	pc.TCP = &tcpStep
 	if err != nil {
-		r.Verdict = "TCP_" + strings.ToUpper(tcpStep.ErrKind)
-		return r
+		pc.Verdict = "TCP_" + strings.ToUpper(tcpStep.ErrKind)
+		return pc
 	}
 
-	// 3. Control TLS first, on the connection we already have: neutral SNI.
-	// Any answer from the server (even a TLS alert) proves the path to the IP is open.
+	// Control first: any answer (even a TLS alert) proves the path to the IP is open.
 	start = time.Now()
 	ctl := tls.Client(conn, &tls.Config{ServerName: *controlSNI, InsecureSkipVerify: true})
 	_ = ctl.SetDeadline(time.Now().Add(*timeout))
 	err = ctl.Handshake()
 	ctl.Close()
 	ctlStep := step(start, err)
-	r.TLSControl = &ctlStep
+	pc.TLSControl = &ctlStep
 	pathOpen := ctlStep.OK || ctlStep.ErrKind == "tls"
 
-	// 4. TLS with the real SNI on a fresh connection, full certificate verification.
 	start = time.Now()
 	conn2, err := dialer.Dial("tcp", addr)
 	var tconn *tls.Conn
@@ -262,7 +347,7 @@ func check(host string, gate *ipGate) Result {
 		err = tconn.Handshake()
 	}
 	tlsStep := step(start, err)
-	r.TLS = &tlsStep
+	pc.TLS = &tlsStep
 
 	if err != nil {
 		if tconn != nil {
@@ -270,36 +355,94 @@ func check(host string, gate *ipGate) Result {
 		}
 		switch {
 		case !pathOpen:
-			r.Verdict = "IP_FILTER_OR_DOWN"
+			pc.Verdict = "IP_FILTER_OR_DOWN"
 		case tlsStep.ErrKind == "timeout":
-			r.Verdict = "SNI_DPI_DROP"
+			pc.Verdict = "SNI_DPI_DROP"
 		case tlsStep.ErrKind == "reset" || tlsStep.ErrKind == "eof":
-			r.Verdict = "SNI_DPI_RESET"
+			pc.Verdict = "SNI_DPI_RESET"
 		case tlsStep.ErrKind == "tls":
-			r.Verdict = "TLS_CERT_PROBLEM"
+			pc.Verdict = "TLS_CERT_PROBLEM"
 		default:
-			r.Verdict = "TLS_OTHER"
+			pc.Verdict = "TLS_OTHER"
 		}
-		return r
+		return pc
 	}
+	pc.conn = tconn
+	pc.Verdict = "OK"
+	return pc
+}
 
-	// 5. HTTP GET.
-	start = time.Now()
-	resp, err := httpGet(tconn, host)
-	tconn.Close()
+// finishHTTP does the HTTP GET over an open real-SNI connection.
+func (r *Result) finishHTTP(pc *PathCheck, host string) {
+	if pc == nil || pc.conn == nil {
+		return
+	}
+	start := time.Now()
+	resp, err := httpGet(pc.conn, host)
+	pc.conn.Close()
+	pc.conn = nil
 	httpStep := step(start, err)
 	r.HTTP = &httpStep
 	r.HTTPStatus = resp.status
 	r.HTTPLocation = resp.location
 	r.HTTPBytes = resp.bytes
 	r.HTTPTitle = resp.title
-
-	if err != nil {
+	if err != nil && (r.Verdict == "OK" || r.Verdict == "DNS_SPOOF") {
 		r.Verdict = "HTTP_" + strings.ToUpper(httpStep.ErrKind)
-	} else {
-		r.Verdict = "OK"
 	}
-	return r
+}
+
+// markStubs: an address that local DNS returns for two or more different
+// domains, while DoH gives each of them something else, is a provider stub.
+func markStubs(results []Result) []string {
+	domains := map[string]map[string]bool{}
+	for _, r := range results {
+		if r.DNSDisjoint && len(r.LocalIPs) > 0 {
+			ip := r.LocalIPs[0]
+			if domains[ip] == nil {
+				domains[ip] = map[string]bool{}
+			}
+			domains[ip][r.Target] = true
+		}
+	}
+	var stubs []string
+	for ip, ds := range domains {
+		if len(ds) >= 2 {
+			stubs = append(stubs, ip)
+		}
+	}
+	sort.Strings(stubs)
+	isStub := map[string]bool{}
+	for _, ip := range stubs {
+		isStub[ip] = true
+	}
+	for i := range results {
+		r := &results[i]
+		if r.DNSDisjoint && len(r.LocalIPs) > 0 && isStub[r.LocalIPs[0]] {
+			r.DNSSpoof = true
+		}
+	}
+	return stubs
+}
+
+func summarize(targets []string, results []Result) []Summary {
+	var out []Summary
+	for _, t := range targets {
+		counts := map[string]int{}
+		for _, r := range results {
+			if r.Target == t {
+				counts[r.Verdict]++
+			}
+		}
+		best, bestN := "", -1
+		for v, n := range counts {
+			if n > bestN || (n == bestN && v < best) {
+				best, bestN = v, n
+			}
+		}
+		out = append(out, Summary{Target: t, Verdict: best, Stable: len(counts) == 1, Counts: counts})
+	}
+	return out
 }
 
 // ipGate serializes checks per IP and keeps a minimum gap between them.
@@ -429,6 +572,61 @@ func resolve(d *net.Dialer, server, host string) ([]string, error) {
 	return out, err
 }
 
+func dohEndpoints() []string {
+	var out []string
+	for _, s := range strings.Split(*dohList, ",") {
+		if s = strings.TrimSpace(s); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// resolveDoH asks DNS-over-HTTPS JSON endpoints in order; the first that answers wins.
+// Traffic goes through the same dialer, so -iface binding applies here too.
+func resolveDoH(d *net.Dialer, host string) ([]string, string, string) {
+	client := &http.Client{
+		Timeout:   *timeout,
+		Transport: &http.Transport{DialContext: d.DialContext, TLSHandshakeTimeout: *timeout},
+	}
+	var errs []string
+	for _, ep := range dohEndpoints() {
+		req, err := http.NewRequest(http.MethodGet, ep+"?name="+host+"&type=A", nil)
+		if err != nil {
+			errs = append(errs, err.Error())
+			continue
+		}
+		req.Header.Set("Accept", "application/dns-json")
+		resp, err := client.Do(req)
+		if err != nil {
+			errs = append(errs, err.Error())
+			continue
+		}
+		var body struct {
+			Status int
+			Answer []struct {
+				Type int    `json:"type"`
+				Data string `json:"data"`
+			}
+		}
+		err = json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&body)
+		resp.Body.Close()
+		if err != nil {
+			errs = append(errs, ep+": "+err.Error())
+			continue
+		}
+		ips := []string{}
+		for _, a := range body.Answer {
+			if a.Type == 1 { // A record
+				ips = append(ips, a.Data)
+			}
+		}
+		sort.Strings(ips)
+		return ips, ep, ""
+	}
+	return []string{}, "", strings.Join(errs, "; ")
+}
+
 func lookupNetwork() Network {
 	client := &http.Client{Timeout: 8 * time.Second}
 	resp, err := client.Get("https://ipinfo.io/json")
@@ -443,22 +641,31 @@ func lookupNetwork() Network {
 	return n
 }
 
+// extractTitle returns the text of the first real <title> tag
+// (not a "<title" substring inside a script).
 func extractTitle(html string) string {
 	lower := strings.ToLower(html)
-	i := strings.Index(lower, "<title")
-	if i < 0 {
-		return ""
+	for off := 0; ; {
+		i := strings.Index(lower[off:], "<title")
+		if i < 0 {
+			return ""
+		}
+		i += off
+		next := i + len("<title")
+		if next < len(lower) && (lower[next] == '>' || lower[next] == ' ') {
+			j := strings.Index(lower[i:], ">")
+			k := strings.Index(lower[i:], "</title>")
+			if j < 0 || k < 0 || k <= j {
+				return ""
+			}
+			t := strings.TrimSpace(html[i+j+1 : i+k])
+			if len(t) > 120 {
+				t = t[:120]
+			}
+			return t
+		}
+		off = next
 	}
-	j := strings.Index(lower[i:], ">")
-	k := strings.Index(lower[i:], "</title>")
-	if j < 0 || k < 0 || k <= j {
-		return ""
-	}
-	t := strings.TrimSpace(html[i+j+1 : i+k])
-	if len(t) > 120 {
-		t = t[:120]
-	}
-	return t
 }
 
 func step(start time.Time, err error) Step {
@@ -527,12 +734,13 @@ func systemNameserver() string {
 	return "127.0.0.53"
 }
 
-func sameSet(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
+func disjoint(a, b []string) bool {
+	set := map[string]bool{}
+	for _, x := range a {
+		set[x] = true
 	}
-	for i := range a {
-		if a[i] != b[i] {
+	for _, y := range b {
+		if set[y] {
 			return false
 		}
 	}
