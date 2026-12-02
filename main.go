@@ -49,7 +49,7 @@ import (
 	"time"
 )
 
-// Set at build time: go build -ldflags "-X main.version=v0.5.0"
+// Set at build time: go build -ldflags "-X main.version=v0.5.1"
 var version = "dev"
 
 const schemaVersion = 3
@@ -483,7 +483,7 @@ func apiRequest(method, path string, body io.Reader) (*http.Request, error) {
 }
 
 func post(payload []byte) error {
-	req, err := apiRequest(http.MethodPost, "/api/node/batches", bytes.NewReader(payload))
+	req, err := apiRequest(http.MethodPost, "/api/nodes/reports", bytes.NewReader(payload))
 	if err != nil {
 		return err
 	}
@@ -495,10 +495,25 @@ func post(payload []byte) error {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode/100 != 2 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return fmt.Errorf("status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return statusError(resp)
 	}
 	return nil
+}
+
+// statusError keeps error messages short: one line, no HTML pages in the journal.
+func statusError(resp *http.Response) error {
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+	msg := strings.Join(strings.Fields(string(body)), " ")
+	if strings.Contains(resp.Header.Get("Content-Type"), "html") || strings.HasPrefix(msg, "<") {
+		msg = ""
+	}
+	if len(msg) > 200 {
+		msg = msg[:200]
+	}
+	if msg == "" {
+		return fmt.Errorf("status %d (%s)", resp.StatusCode, resp.Request.URL.Path)
+	}
+	return fmt.Errorf("status %d (%s): %s", resp.StatusCode, resp.Request.URL.Path, msg)
 }
 
 // fetchTargets gets this node's target list from the backend. On success the list is
@@ -528,7 +543,7 @@ func fetchTargets() []string {
 }
 
 func fetchTargetsRemote() ([]string, error) {
-	req, err := apiRequest(http.MethodGet, "/api/node/targets", nil)
+	req, err := apiRequest(http.MethodGet, "/api/nodes/targets", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -539,8 +554,7 @@ func fetchTargetsRemote() ([]string, error) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return nil, fmt.Errorf("status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return nil, statusError(resp)
 	}
 	var body struct {
 		Targets []string `json:"targets"`
