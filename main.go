@@ -13,15 +13,15 @@
 // Per target: DNS (local resolver + DoH) -> for each address: TCP -> TLS with
 // neutral SNI -> TLS with real SNI -> HTTP GET (only if TLS succeeded).
 //
-// Output: one JSON batch (the payload the agent will POST to the backend).
+// Output: one JSON batch, saved with -out and/or posted to the backend (-api).
 // A one-line summary per target goes to stderr for humans.
 //
 // Usage:
 //
-//	./zond > batch.json
-//	./zond -list domains.txt -out batch.json
-//	./zond -target meduza.io
-//	./zond -post https://host/api/nodes/results -token XXX
+//	ZOND_API=https://zond.one ZOND_TOKEN=xxx ./zond -out batch.json
+//	    targets come from the backend, the batch is posted back to it
+//	./zond -target meduza.io                 one domain, print JSON, no backend
+//	./zond -list domains.txt -out batch.json  own list, no backend unless -api is set
 //	sudo ./zond -iface wwan0 -dns 10.0.0.1 ...
 //	./zond -version
 package main
@@ -49,7 +49,7 @@ import (
 	"time"
 )
 
-// Set at build time: go build -ldflags "-X main.version=v0.3.5"
+// Set at build time: go build -ldflags "-X main.version=v0.5.0"
 var version = "dev"
 
 const schemaVersion = 3
@@ -111,22 +111,13 @@ type Batch struct {
 	Results      []Result `json:"results"`
 }
 
-// Built-in list used when neither -target nor -list is given.
-var defaultTargets = []string{
-	"ya.ru", "vk.com", "gosuslugi.ru", "google.com",
-	"linkedin.com", "rutracker.org",
-	"meduza.io", "instagram.com", "facebook.com", "x.com", "discord.com",
-	"signal.org", "torproject.org", "youtube.com",
-	"bbc.com", "dw.com", "publico.pt",
-	"1xbet.com", "pokerstars.com", "pornhub.com",
-}
-
 var (
 	target      = flag.String("target", "", "check one domain")
 	listFile    = flag.String("list", "", "file with one domain per line")
-	outFile     = flag.String("out", "", "write batch JSON to this file (default: stdout)")
-	postURL     = flag.String("post", "", "POST batch JSON to this URL")
-	token       = flag.String("token", "", "bearer token for -post")
+	outFile     = flag.String("out", "", "write batch JSON to this file (default: stdout when not posting)")
+	apiBase     = flag.String("api", os.Getenv("ZOND_API"), "backend base URL: targets are fetched from it and the batch is posted to it (env ZOND_API)")
+	token       = flag.String("token", os.Getenv("ZOND_TOKEN"), "node token for the backend (env ZOND_TOKEN)")
+	targetsFile = flag.String("targets-cache", "targets.json", "last target list received from the backend, used if it is unreachable")
 	probeID     = flag.String("probe-id", "", "probe identifier to put into the batch")
 	parallel    = flag.Int("parallel", 4, "targets checked in parallel")
 	ipGap       = flag.Duration("ip-gap", 15*time.Second, "min pause between checks of the same IP")
@@ -152,7 +143,7 @@ func main() {
 		*localDNS = systemNameserver()
 	}
 
-	targets := defaultTargets
+	var targets []string
 	switch {
 	case *target != "":
 		targets = []string{*target}
@@ -161,6 +152,13 @@ func main() {
 		if targets, err = readList(*listFile); err != nil {
 			fatal("read list: %v", err)
 		}
+	case *apiBase != "":
+		targets = fetchTargets()
+	default:
+		fatal("no targets: use -target, -list, or -api (ZOND_API) to get them from the backend")
+	}
+	if len(targets) == 0 {
+		fatal("target list is empty")
 	}
 
 	batch := Batch{
@@ -192,15 +190,15 @@ func main() {
 			fatal("write: %v", err)
 		}
 		logf("saved to %s", *outFile)
-	} else if *postURL == "" {
+	} else if *apiBase == "" {
 		os.Stdout.Write(payload)
 	}
 
-	if *postURL != "" {
+	if *apiBase != "" {
 		if err := post(payload); err != nil {
 			fatal("post: %v", err)
 		}
-		logf("posted %d results to %s", len(batch.Results), *postURL)
+		logf("posted %d results to %s", len(batch.Results), *apiBase)
 	}
 }
 
@@ -470,15 +468,26 @@ func extractTitle(html string) string {
 	return t
 }
 
+func apiURL(path string) string { return strings.TrimRight(*apiBase, "/") + path }
+
+func apiRequest(method, path string, body io.Reader) (*http.Request, error) {
+	req, err := http.NewRequest(method, apiURL(path), body)
+	if err != nil {
+		return nil, err
+	}
+	if *token != "" {
+		req.Header.Set("Authorization", "Bearer "+*token)
+	}
+	req.Header.Set("X-Zond-Version", version)
+	return req, nil
+}
+
 func post(payload []byte) error {
-	req, err := http.NewRequest(http.MethodPost, *postURL, bytes.NewReader(payload))
+	req, err := apiRequest(http.MethodPost, "/api/node/batches", bytes.NewReader(payload))
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if *token != "" {
-		req.Header.Set("Authorization", "Bearer "+*token)
-	}
 	client := &http.Client{Timeout: 30 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -490,6 +499,56 @@ func post(payload []byte) error {
 		return fmt.Errorf("status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	return nil
+}
+
+// fetchTargets gets this node's target list from the backend. On success the list is
+// cached to -targets-cache; if the backend is unreachable, the cached list is used, so a
+// node keeps measuring (and saving batches) while the backend is down or blocked.
+func fetchTargets() []string {
+	list, err := fetchTargetsRemote()
+	if err == nil {
+		if data, jerr := json.Marshal(list); jerr == nil {
+			if werr := os.WriteFile(*targetsFile, data, 0o644); werr != nil {
+				logf("targets: cannot write cache: %v", werr)
+			}
+		}
+		logf("targets: %d from backend", len(list))
+		return list
+	}
+	logf("targets: backend unavailable (%v), using cache %s", err, *targetsFile)
+	data, rerr := os.ReadFile(*targetsFile)
+	if rerr != nil {
+		fatal("targets: no backend and no cache: %v", err)
+	}
+	var cached []string
+	if jerr := json.Unmarshal(data, &cached); jerr != nil {
+		fatal("targets: broken cache %s: %v", *targetsFile, jerr)
+	}
+	return cached
+}
+
+func fetchTargetsRemote() ([]string, error) {
+	req, err := apiRequest(http.MethodGet, "/api/node/targets", nil)
+	if err != nil {
+		return nil, err
+	}
+	client := &http.Client{Timeout: 20 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return nil, fmt.Errorf("status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	var body struct {
+		Targets []string `json:"targets"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&body); err != nil {
+		return nil, err
+	}
+	return body.Targets, nil
 }
 
 func newDialer() *net.Dialer {
