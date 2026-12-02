@@ -49,7 +49,7 @@ import (
 	"time"
 )
 
-// Set at build time: go build -ldflags "-X main.version=v0.3.3"
+// Set at build time: go build -ldflags "-X main.version=v0.3.5"
 var version = "dev"
 
 const schemaVersion = 3
@@ -184,20 +184,23 @@ func main() {
 	if err != nil {
 		fatal("encode: %v", err)
 	}
+	payload = append(payload, '\n')
+
+	// Save locally first, so a failed upload never loses the batch.
+	if *outFile != "" {
+		if err := os.WriteFile(*outFile, payload, 0o644); err != nil {
+			fatal("write: %v", err)
+		}
+		logf("saved to %s", *outFile)
+	} else if *postURL == "" {
+		os.Stdout.Write(payload)
+	}
+
 	if *postURL != "" {
 		if err := post(payload); err != nil {
 			fatal("post: %v", err)
 		}
 		logf("posted %d results to %s", len(batch.Results), *postURL)
-	}
-	switch {
-	case *outFile != "":
-		if err := os.WriteFile(*outFile, append(payload, '\n'), 0o644); err != nil {
-			fatal("write: %v", err)
-		}
-		logf("saved to %s", *outFile)
-	case *postURL == "":
-		os.Stdout.Write(append(payload, '\n'))
 	}
 }
 
@@ -400,8 +403,51 @@ func httpGet(conn *tls.Conn, host string) (httpResult, error) {
 	res.location = resp.Header.Get("Location")
 	body, err := io.ReadAll(io.LimitReader(resp.Body, *maxBody))
 	res.bytes = len(body)
+	if isCP1251(resp.Header.Get("Content-Type"), body) {
+		body = []byte(decodeCP1251(body))
+	}
 	res.title = extractTitle(string(body))
 	return res, err
+}
+
+var charsetRe = regexp.MustCompile(`(?i)charset\s*=\s*["']?([a-z0-9_-]+)`)
+
+// isCP1251 checks the Content-Type header, then <meta charset> in the page head.
+func isCP1251(contentType string, body []byte) bool {
+	cs := ""
+	if m := charsetRe.FindStringSubmatch(contentType); m != nil {
+		cs = m[1]
+	} else {
+		head := body
+		if len(head) > 4096 {
+			head = head[:4096]
+		}
+		if m := charsetRe.FindSubmatch(head); m != nil {
+			cs = string(m[1])
+		}
+	}
+	switch strings.ToLower(cs) {
+	case "windows-1251", "cp1251", "win-1251", "x-cp1251":
+		return true
+	}
+	return false
+}
+
+// Upper half (0x80-0xFF) of windows-1251; 0x98 is undefined.
+var cp1251High = []rune("ЂЃ‚ѓ„…†‡€‰Љ‹ЊЌЋЏђ‘’“”•–—\ufffd™љ›њќћџ\u00a0ЎўЈ¤Ґ¦§Ё©Є«¬\u00ad®Ї°±Ііґµ¶·ё№є»јЅѕї" +
+	"АБВГДЕЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯабвгдежзийклмнопрстуфхцчшщъыьэюя")
+
+func decodeCP1251(b []byte) string {
+	var sb strings.Builder
+	sb.Grow(len(b) * 2)
+	for _, c := range b {
+		if c < 0x80 {
+			sb.WriteByte(c)
+		} else {
+			sb.WriteRune(cp1251High[c-0x80])
+		}
+	}
+	return sb.String()
 }
 
 var (
