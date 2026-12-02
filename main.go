@@ -13,15 +13,15 @@
 // Per target: DNS (local resolver + DoH) -> for each address: TCP -> TLS with
 // neutral SNI -> TLS with real SNI -> HTTP GET (only if TLS succeeded).
 //
-// Output: one JSON batch, saved with -out and/or posted to the backend (-api).
+// Output: one JSON report, saved with -out and/or posted to the backend (-api).
 // A one-line summary per target goes to stderr for humans.
 //
 // Usage:
 //
-//	ZOND_API=https://zond.one ZOND_TOKEN=xxx ./zond -out batch.json
-//	    targets come from the backend, the batch is posted back to it
+//	ZOND_API=https://zond.one ZOND_TOKEN=xxx ./zond -out report.json
+//	    targets come from the backend, the report is posted back to it
 //	./zond -target meduza.io                 one domain, print JSON, no backend
-//	./zond -list domains.txt -out batch.json  own list, no backend unless -api is set
+//	./zond -list domains.txt -out report.json  own list, no backend unless -api is set
 //	sudo ./zond -iface wwan0 -dns 10.0.0.1 ...
 //	./zond -version
 package main
@@ -49,10 +49,10 @@ import (
 	"time"
 )
 
-// Set at build time: go build -ldflags "-X main.version=v0.5.1"
+// Set at build time: go build -ldflags "-X main.version=v0.6.0"
 var version = "dev"
 
-const schemaVersion = 3
+const schemaVersion = 4
 
 type Step struct {
 	OK      bool    `json:"ok"`
@@ -96,9 +96,9 @@ type Network struct {
 	Error   string `json:"error,omitempty"`
 }
 
-type Batch struct {
+type Report struct {
 	Schema       int      `json:"schema"`
-	BatchID      string   `json:"batch_id"`
+	ReportID     string   `json:"report_id"`
 	ProbeID      string   `json:"probe_id,omitempty"`
 	ProbeVersion string   `json:"probe_version"`
 	Iface        string   `json:"iface,omitempty"`
@@ -114,11 +114,11 @@ type Batch struct {
 var (
 	target      = flag.String("target", "", "check one domain")
 	listFile    = flag.String("list", "", "file with one domain per line")
-	outFile     = flag.String("out", "", "write batch JSON to this file (default: stdout when not posting)")
-	apiBase     = flag.String("api", os.Getenv("ZOND_API"), "backend base URL: targets are fetched from it and the batch is posted to it (env ZOND_API)")
+	outFile     = flag.String("out", "", "write report JSON to this file (default: stdout when not posting)")
+	apiBase     = flag.String("api", os.Getenv("ZOND_API"), "backend base URL: targets are fetched from it and the report is posted to it (env ZOND_API)")
 	token       = flag.String("token", os.Getenv("ZOND_TOKEN"), "node token for the backend (env ZOND_TOKEN)")
 	targetsFile = flag.String("targets-cache", "targets.json", "last target list received from the backend, used if it is unreachable")
-	probeID     = flag.String("probe-id", "", "probe identifier to put into the batch")
+	probeID     = flag.String("probe-id", "", "probe identifier to put into the report")
 	parallel    = flag.Int("parallel", 4, "targets checked in parallel")
 	ipGap       = flag.Duration("ip-gap", 15*time.Second, "min pause between checks of the same IP")
 	pathGap     = flag.Duration("path-gap", 15*time.Second, "pause between the two addresses of one target")
@@ -161,9 +161,9 @@ func main() {
 		fatal("target list is empty")
 	}
 
-	batch := Batch{
+	report := Report{
 		Schema:       schemaVersion,
-		BatchID:      newID(),
+		ReportID:     newID(),
 		ProbeID:      *probeID,
 		ProbeVersion: version,
 		Iface:        *iface,
@@ -172,19 +172,19 @@ func main() {
 		ControlSNI:   *controlSNI,
 		StartedAt:    now(),
 	}
-	batch.Network = lookupNetwork()
-	logf("network: %s %s %s %s", batch.Network.IP, batch.Network.Org, batch.Network.City, batch.Network.Country)
+	report.Network = lookupNetwork()
+	logf("network: %s %s %s %s", report.Network.IP, report.Network.Org, report.Network.City, report.Network.Country)
 
-	batch.Results = runAll(targets)
-	batch.FinishedAt = now()
+	report.Results = runAll(targets)
+	report.FinishedAt = now()
 
-	payload, err := json.Marshal(batch)
+	payload, err := json.Marshal(report)
 	if err != nil {
 		fatal("encode: %v", err)
 	}
 	payload = append(payload, '\n')
 
-	// Save locally first, so a failed upload never loses the batch.
+	// Save locally first, so a failed upload never loses the report.
 	if *outFile != "" {
 		if err := os.WriteFile(*outFile, payload, 0o644); err != nil {
 			fatal("write: %v", err)
@@ -198,7 +198,7 @@ func main() {
 		if err := post(payload); err != nil {
 			fatal("post: %v", err)
 		}
-		logf("posted %d results to %s", len(batch.Results), *apiBase)
+		logf("posted %d results to %s", len(report.Results), *apiBase)
 	}
 }
 
@@ -518,7 +518,7 @@ func statusError(resp *http.Response) error {
 
 // fetchTargets gets this node's target list from the backend. On success the list is
 // cached to -targets-cache; if the backend is unreachable, the cached list is used, so a
-// node keeps measuring (and saving batches) while the backend is down or blocked.
+// node keeps measuring (and saving reports) while the backend is down or blocked.
 func fetchTargets() []string {
 	list, err := fetchTargetsRemote()
 	if err == nil {
